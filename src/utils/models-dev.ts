@@ -43,18 +43,46 @@ export interface ModelsDevModel {
     cache_read?: number
     cache_write?: number
   }
+  /** `<maker provider>/<model id>`, e.g. `google/gemini-2.5-pro`. */
+  canonical_model_id?: string
 }
 
-interface ModelsDevProvider {
+export interface ModelsDevProvider {
   models?: Record<string, ModelsDevModel>
 }
 
 /**
- * Several catalog providers can list the same model id; prefer the
- * entry that actually carries the metadata we enrich with.
+ * Several catalog providers can list the same model id, and resellers
+ * publish their own reasoning levels for it (a generic none…max list on
+ * a model whose maker offers low…xhigh). Prefer the maker's own entry —
+ * the one whose `<provider>/<id>` is the model's `canonical_model_id` —
+ * then the entry that carries the metadata we enrich with. Ties keep the
+ * earlier entry.
  */
-function metadataScore(m: ModelsDevModel): number {
-  return (m.reasoning_options?.length ? 2 : 0) + (m.cost ? 1 : 0)
+function entryScore(providerID: string, m: ModelsDevModel): number {
+  const canonical = typeof m.canonical_model_id === 'string' &&
+    m.canonical_model_id.toLowerCase() === `${providerID}/${m.id}`.toLowerCase()
+  return (canonical ? 4 : 0) + (m.reasoning_options?.length ? 2 : 0) + (m.cost ? 1 : 0)
+}
+
+/** Index every catalog model by lowercase id, one entry per id. */
+export function indexModelsDev(
+  data: Record<string, ModelsDevProvider>,
+): Map<string, ModelsDevModel> {
+  const index = new Map<string, ModelsDevModel>()
+  const scores = new Map<string, number>()
+  for (const [providerID, provider] of Object.entries(data ?? {})) {
+    for (const model of Object.values(provider?.models ?? {})) {
+      if (!model || typeof model !== 'object' || !model.id) continue
+      const key = model.id.toLowerCase()
+      const score = entryScore(providerID, model)
+      if (!index.has(key) || score > scores.get(key)!) {
+        index.set(key, model)
+        scores.set(key, score)
+      }
+    }
+  }
+  return index
 }
 
 let catalogPromise: Promise<Map<string, ModelsDevModel> | null> | null = null
@@ -65,19 +93,7 @@ async function fetchCatalog(): Promise<Map<string, ModelsDevModel> | null> {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     })
     if (!response.ok) return null
-    const data = (await response.json()) as Record<string, ModelsDevProvider>
-    const index = new Map<string, ModelsDevModel>()
-    for (const provider of Object.values(data)) {
-      for (const model of Object.values(provider?.models ?? {})) {
-        if (!model || typeof model !== 'object' || !model.id) continue
-        const key = model.id.toLowerCase()
-        const existing = index.get(key)
-        if (!existing || metadataScore(model) > metadataScore(existing)) {
-          index.set(key, model)
-        }
-      }
-    }
-    return index
+    return indexModelsDev((await response.json()) as Record<string, ModelsDevProvider>)
   } catch {
     return null
   }

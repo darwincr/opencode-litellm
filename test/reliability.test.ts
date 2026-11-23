@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import plugin from '../src'
 import type { Context } from '@opencode/plugin/promise/plugin'
 import { toProviderModels } from '../src/plugin/v2'
-import { applyModelsDevMetadata } from '../src/utils/models-dev'
+import { applyModelsDevMetadata, indexModelsDev, matchModelsDev } from '../src/utils/models-dev'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -75,6 +75,34 @@ describe('model discovery reliability', () => {
     await app.prompt()
     expect([...app.models().keys()]).toEqual(['ready'])
     await cleanup?.()
+  })
+
+  it('prefers the maker catalog entry over earlier resellers listing the same id', () => {
+    const cost = { input: 1, output: 2 }
+    const index = indexModelsDev({
+      reseller: { models: { 'gemini-x': {
+        id: 'gemini-x', canonical_model_id: 'google/gemini-x', cost,
+        reasoning_options: [{ type: 'effort', values: ['none', 'low', 'medium', 'high', 'max'] }],
+      } } },
+      google: { models: { 'gemini-x': {
+        id: 'gemini-x', canonical_model_id: 'google/gemini-x', cost,
+        reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high', 'xhigh'] }],
+      } } },
+      later: { models: { 'gemini-x': {
+        id: 'gemini-x', canonical_model_id: 'google/gemini-x', cost,
+        reasoning_options: [{ type: 'effort', values: ['low'] }],
+      } } },
+    })
+    expect(matchModelsDev(index, 'CLIProxyGemini/gemini-x-xhigh')?.reasoning_options)
+      .toEqual([{ type: 'effort', values: ['low', 'medium', 'high', 'xhigh'] }])
+
+    // Without a maker entry, the richest entry wins and ties keep the first.
+    const fallback = indexModelsDev({
+      bare: { models: { m: { id: 'm' } } },
+      first: { models: { m: { id: 'm', cost, reasoning_options: [{ type: 'effort', values: ['high'] }] } } },
+      second: { models: { m: { id: 'm', cost, reasoning_options: [{ type: 'effort', values: ['low'] }] } } },
+    })
+    expect(fallback.get('m')?.reasoning_options).toEqual([{ type: 'effort', values: ['high'] }])
   })
 
   it('uses catalog metadata to fill gaps without overriding explicit proxy capabilities', () => {

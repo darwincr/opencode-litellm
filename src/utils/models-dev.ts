@@ -55,13 +55,16 @@ export interface ModelsDevProvider {
  * Several catalog providers can list the same model id, and resellers
  * publish their own reasoning levels for it (a generic none…max list on
  * a model whose maker offers low…xhigh). Prefer the maker's own entry —
- * the one whose `<provider>/<id>` is the model's `canonical_model_id` —
- * then the entry that carries the metadata we enrich with. Ties keep the
- * earlier entry.
+ * the one whose `<provider>/<id>` is a `canonical_model_id` some entry
+ * names (the maker's entry often leaves its own unset) — then the entry
+ * that carries the metadata we enrich with. Ties keep the earlier entry.
  */
-function entryScore(providerID: string, m: ModelsDevModel): number {
-  const canonical = typeof m.canonical_model_id === 'string' &&
-    m.canonical_model_id.toLowerCase() === `${providerID}/${m.id}`.toLowerCase()
+function entryScore(
+  providerID: string,
+  m: ModelsDevModel,
+  canonicalIds: ReadonlySet<string>,
+): number {
+  const canonical = canonicalIds.has(`${providerID}/${m.id}`.toLowerCase())
   return (canonical ? 4 : 0) + (m.reasoning_options?.length ? 2 : 0) + (m.cost ? 1 : 0)
 }
 
@@ -69,13 +72,21 @@ function entryScore(providerID: string, m: ModelsDevModel): number {
 export function indexModelsDev(
   data: Record<string, ModelsDevProvider>,
 ): Map<string, ModelsDevModel> {
+  const canonicalIds = new Set<string>()
+  for (const provider of Object.values(data ?? {})) {
+    for (const model of Object.values(provider?.models ?? {})) {
+      if (typeof model?.canonical_model_id === 'string') {
+        canonicalIds.add(model.canonical_model_id.toLowerCase())
+      }
+    }
+  }
   const index = new Map<string, ModelsDevModel>()
   const scores = new Map<string, number>()
   for (const [providerID, provider] of Object.entries(data ?? {})) {
     for (const model of Object.values(provider?.models ?? {})) {
       if (!model || typeof model !== 'object' || !model.id) continue
       const key = model.id.toLowerCase()
-      const score = entryScore(providerID, model)
+      const score = entryScore(providerID, model, canonicalIds)
       if (!index.has(key) || score > scores.get(key)!) {
         index.set(key, model)
         scores.set(key, score)
@@ -142,30 +153,42 @@ export function matchModelsDev(
   return undefined
 }
 
+/**
+ * `[major, minor]` of a Claude family id: `claude-opus-4-5-20251101`,
+ * `claude-sonnet-4.6`, `claude-opus-5`, `claude-3-7-sonnet-20250219`.
+ * Versions are one or two digits, so a date suffix is never read as one.
+ */
+function claudeVersion(id: string, family: string): [number, number] | null {
+  const v = '(\\d{1,2})(?:[.-](\\d{1,2}))?'
+  const m = new RegExp(
+    `${family}-${v}(?=[.@-]|$)|claude-${v}-${family}(?=[.@-]|$)`,
+    'i',
+  ).exec(id)
+  if (!m) return null
+  return [Number(m[1] ?? m[3]), Number(m[2] ?? m[4] ?? 0)]
+}
+
 /** Claude Opus ≥ 4.7 (adaptive thinking, summarized display). */
 function isOpus47Plus(id: string): boolean {
-  // Single version number (`claude-opus-5`) — major-only ids ≥ 5.
-  const single = /opus-(\d+)(?:[.@-]|$)/i.exec(id)
-  const m = /opus-(\d+)[.-](\d+)(?:[.@-]|$)|claude-(\d+)[.-](\d+)-opus(?:[.@-]|$)/i.exec(id)
-  if (m) {
-    const major = Number(m[1] ?? m[3])
-    const minor = Number(m[2] ?? m[4])
-    return major > 4 || (major === 4 && minor >= 7)
-  }
-  if (single) return Number(single[1]) >= 5
-  return false
+  const v = claudeVersion(id, 'opus')
+  return !!v && (v[0] > 4 || (v[0] === 4 && v[1] >= 7))
 }
 
 /** Claude Sonnet ≥ 5 (adaptive thinking, summarized display). */
 function isSonnet5Plus(id: string): boolean {
-  const m = /sonnet-(\d+)(?:[.@-]|$)|claude-(\d+)-sonnet(?:[.@-]|$)/i.exec(id)
-  if (!m) return false
-  return Number(m[1] ?? m[2]) >= 5
+  const v = claudeVersion(id, 'sonnet')
+  return !!v && v[0] >= 5
+}
+
+/** Claude Haiku ≥ 5 (adaptive thinking, summarized display). */
+function isHaiku5Plus(id: string): boolean {
+  const v = claudeVersion(id, 'haiku')
+  return !!v && v[0] >= 5
 }
 
 /** Models whose adaptive thinking traces render as summaries. */
 function claudeSummarized(id: string): boolean {
-  return isOpus47Plus(id) || isSonnet5Plus(id) || id.includes('fable-5')
+  return isOpus47Plus(id) || isSonnet5Plus(id) || isHaiku5Plus(id) || id.includes('fable-5')
 }
 
 /** Models that accept `thinking: {type: "adaptive"}` + `effort`. */

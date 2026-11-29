@@ -103,6 +103,37 @@ describe('model discovery reliability', () => {
       second: { models: { m: { id: 'm', cost, reasoning_options: [{ type: 'effort', values: ['low'] }] } } },
     })
     expect(fallback.get('m')?.reasoning_options).toEqual([{ type: 'effort', values: ['high'] }])
+
+    // The maker's entry often leaves its own `canonical_model_id` unset;
+    // a reseller naming it is enough.
+    const unnamed = indexModelsDev({
+      reseller: { models: { 'claude-x': {
+        id: 'claude-x', canonical_model_id: 'anthropic/claude-x', cost,
+        reasoning_options: [{ type: 'effort', values: ['none', 'low', 'high'] }],
+      } } },
+      anthropic: { models: { 'claude-x': {
+        id: 'claude-x', cost,
+        reasoning_options: [{ type: 'effort', values: ['low', 'high', 'max'] }],
+      } } },
+    })
+    expect(unnamed.get('claude-x')?.reasoning_options)
+      .toEqual([{ type: 'effort', values: ['low', 'high', 'max'] }])
+  })
+
+  it('builds adaptive effort variants for Claude Haiku 5+ and never reads a date as a version', () => {
+    const effort = { reasoning: true, reasoning_options: [{ type: 'effort', values: ['low', 'max'] }] }
+    const haiku: Record<string, any> = {}
+    applyModelsDevMetadata(haiku, effort, '@ai-sdk/anthropic', 'CLIProxyAnthropic/claude-haiku-5-5')
+    expect(haiku.variants).toEqual({
+      low: { options: { thinking: { type: 'adaptive', display: 'summarized' }, effort: 'low' } },
+      max: { options: { thinking: { type: 'adaptive', display: 'summarized' }, effort: 'max' } },
+    })
+    for (const id of ['claude-haiku-4-5-20251001', 'claude-3-5-haiku-20241022',
+      'claude-3-7-sonnet-20250219', 'claude-opus-4-20250514']) {
+      const entry: Record<string, any> = {}
+      applyModelsDevMetadata(entry, effort, '@ai-sdk/anthropic', id)
+      expect(entry.variants, id).toBeUndefined()
+    }
   })
 
   it('uses catalog metadata to fill gaps without overriding explicit proxy capabilities', () => {

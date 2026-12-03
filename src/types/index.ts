@@ -53,6 +53,8 @@ export interface LiteLLMModelInfo {
   db_model?: boolean
   /** Alias LiteLLM assigns to the model; mirrors the `/v1/models` id. */
   key?: string
+  /** LiteLLM provider that serves the model (e.g. "zai", "anthropic"). */
+  litellm_provider?: string
   mode?: string
   max_tokens?: number
   max_input_tokens?: number

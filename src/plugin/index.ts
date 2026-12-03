@@ -510,7 +510,10 @@ export const LiteLLMPlugin: Plugin = async (_input: PluginInput) => {
               continue
             }
             if (modelsDevIndex) {
-              const catalogEntry = matchModelsDev(modelsDevIndex, model.id)
+              const catalogEntry = matchModelsDev(modelsDevIndex, model.id, [
+                info?.litellm_provider,
+                model.litellm_provider,
+              ])
               if (catalogEntry) {
                 applyModelsDevMetadata(entry, catalogEntry, npm, model.id)
                 enriched++

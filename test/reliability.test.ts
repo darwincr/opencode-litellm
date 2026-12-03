@@ -120,6 +120,41 @@ describe('model discovery reliability', () => {
       .toEqual([{ type: 'effort', values: ['low', 'high', 'max'] }])
   })
 
+  it('prefers the serving provider entry, then the maker entry a reseller id resolves to', () => {
+    const cost = { input: 1.4, output: 4.4 }
+    const effort = [{ type: 'effort', values: ['low', 'high', 'max'] }]
+    const index = indexModelsDev({
+      vercel: { models: { 'zai/glm-x': {
+        id: 'zai/glm-x', canonical_model_id: 'zhipuai/glm-x', cost, reasoning_options: effort,
+        modalities: { input: ['text', 'image'], output: ['text'] }, limit: { context: 1048576, output: 262144 },
+      } } },
+      zai: { models: { 'glm-x': {
+        id: 'glm-x', canonical_model_id: 'zhipuai/glm-x', cost, reasoning_options: effort,
+        modalities: { input: ['text', 'image', 'video', 'pdf'], output: ['text'] }, limit: { context: 1000000, output: 131072 },
+      } } },
+      zhipuai: { models: { 'glm-x': {
+        id: 'glm-x', canonical_model_id: 'zhipuai/glm-x', cost: { input: 1.2, output: 4.2 }, reasoning_options: effort,
+        modalities: { input: ['text', 'image', 'video', 'pdf'], output: ['text'] }, limit: { context: 1000000, output: 131072 },
+      } } },
+    })
+    // LiteLLM's provider names the catalog provider that serves the model.
+    expect(matchModelsDev(index, 'zai/glm-x', [undefined, 'ZAI'])?.cost).toEqual(cost)
+    // Without one, the reseller's raw-id hit resolves to the maker's entry.
+    const maker = matchModelsDev(index, 'zai/glm-x', ['cliproxy'])
+    expect(maker?.cost).toEqual({ input: 1.2, output: 4.2 })
+    expect(maker?.modalities?.input).toEqual(['text', 'image', 'video', 'pdf'])
+    expect(maker?.limit).toEqual({ context: 1000000, output: 131072 })
+  })
+
+  it('ranks priced catalog entries above $0 subscription-plan entries', () => {
+    const effort = [{ type: 'effort', values: ['high'] }]
+    const index = indexModelsDev({
+      'coding-plan': { models: { m: { id: 'm', cost: { input: 0, output: 0, cache_read: 0 }, reasoning_options: effort } } },
+      paid: { models: { m: { id: 'm', cost: { input: 1, output: 3 }, reasoning_options: effort } } },
+    })
+    expect(matchModelsDev(index, 'route/m')?.cost).toEqual({ input: 1, output: 3 })
+  })
+
   it('builds adaptive effort variants for Claude Haiku 5+ and never reads a date as a version', () => {
     const effort = { reasoning: true, reasoning_options: [{ type: 'effort', values: ['low', 'max'] }] }
     const haiku: Record<string, any> = {}

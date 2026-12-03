@@ -9,8 +9,9 @@
  * build variant pickers for providers it knows.
  *
  * This module fetches the catalog once per process, indexes every model
- * by id, matches discovered LiteLLM ids against it (stripping route
- * prefixes like `CLIProxyAnthropic/` and alias suffixes like `-low`),
+ * by id and by provider, matches discovered LiteLLM ids against it
+ * (preferring the serving provider's entry, then the maker's; stripping
+ * route prefixes like `CLIProxyAnthropic/` and alias suffixes like `-low`),
  * and converts `reasoning_options` into config-level `variants` shaped
  * for the provider's AI SDK adapter — mirroring OpenCode's own
  * effort/budget/toggle → payload mapping.
@@ -51,13 +52,20 @@ export interface ModelsDevProvider {
   models?: Record<string, ModelsDevModel>
 }
 
+/** True when a catalog price is non-zero (coding/token plans list $0). */
+function hasPrice(cost: ModelsDevModel['cost']): boolean {
+  return !!cost && [cost.input, cost.output, cost.cache_read, cost.cache_write]
+    .some((value) => typeof value === 'number' && value > 0)
+}
+
 /**
  * Several catalog providers can list the same model id, and resellers
  * publish their own reasoning levels for it (a generic none…max list on
- * a model whose maker offers low…xhigh). Prefer the maker's own entry —
- * the one whose `<provider>/<id>` is a `canonical_model_id` some entry
- * names (the maker's entry often leaves its own unset) — then the entry
- * that carries the metadata we enrich with. Ties keep the earlier entry.
+ * a model whose maker offers low…xhigh) and their own prices (subscription
+ * plans list $0). Prefer the maker's own entry — the one whose
+ * `<provider>/<id>` is a `canonical_model_id` some entry names (the
+ * maker's entry often leaves its own unset) — then the entry that carries
+ * the metadata we enrich with. Ties keep the earlier entry.
  */
 function entryScore(
   providerID: string,
@@ -65,13 +73,22 @@ function entryScore(
   canonicalIds: ReadonlySet<string>,
 ): number {
   const canonical = canonicalIds.has(`${providerID}/${m.id}`.toLowerCase())
-  return (canonical ? 4 : 0) + (m.reasoning_options?.length ? 2 : 0) + (m.cost ? 1 : 0)
+  return (canonical ? 4 : 0) + (m.reasoning_options?.length ? 2 : 0) + (hasPrice(m.cost) ? 1 : 0)
 }
 
-/** Index every catalog model by lowercase id, one entry per id. */
+/**
+ * The catalog indexed by lowercase model id across providers (the map
+ * itself, one best entry per id) and per provider (`providers`).
+ */
+export class ModelsDevIndex extends Map<string, ModelsDevModel> {
+  /** Lowercase catalog provider id → lowercase model id → entry. */
+  readonly providers = new Map<string, Map<string, ModelsDevModel>>()
+}
+
+/** Index every catalog model by lowercase id and by provider. */
 export function indexModelsDev(
   data: Record<string, ModelsDevProvider>,
-): Map<string, ModelsDevModel> {
+): ModelsDevIndex {
   const canonicalIds = new Set<string>()
   for (const provider of Object.values(data ?? {})) {
     for (const model of Object.values(provider?.models ?? {})) {
@@ -80,25 +97,28 @@ export function indexModelsDev(
       }
     }
   }
-  const index = new Map<string, ModelsDevModel>()
+  const index = new ModelsDevIndex()
   const scores = new Map<string, number>()
   for (const [providerID, provider] of Object.entries(data ?? {})) {
+    const byId = new Map<string, ModelsDevModel>()
     for (const model of Object.values(provider?.models ?? {})) {
       if (!model || typeof model !== 'object' || !model.id) continue
       const key = model.id.toLowerCase()
+      if (!byId.has(key)) byId.set(key, model)
       const score = entryScore(providerID, model, canonicalIds)
       if (!index.has(key) || score > scores.get(key)!) {
         index.set(key, model)
         scores.set(key, score)
       }
     }
+    index.providers.set(providerID.toLowerCase(), byId)
   }
   return index
 }
 
-let catalogPromise: Promise<Map<string, ModelsDevModel> | null> | null = null
+let catalogPromise: Promise<ModelsDevIndex | null> | null = null
 
-async function fetchCatalog(): Promise<Map<string, ModelsDevModel> | null> {
+async function fetchCatalog(): Promise<ModelsDevIndex | null> {
   try {
     const response = await fetch(MODELS_DEV_URL, {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -111,7 +131,7 @@ async function fetchCatalog(): Promise<Map<string, ModelsDevModel> | null> {
 }
 
 /** Fetch + index the catalog, memoized per process. Never throws. */
-export function loadModelsDevIndex(): Promise<Map<string, ModelsDevModel> | null> {
+export function loadModelsDevIndex(): Promise<ModelsDevIndex | null> {
   if (!catalogPromise) catalogPromise = fetchCatalog()
   return catalogPromise
 }
@@ -124,14 +144,11 @@ export function loadModelsDevIndex(): Promise<Map<string, ModelsDevModel> | null
 const ALIAS_SUFFIX = /-(extra-low|minimal|none|low|medium|high|xhigh|max)$/
 
 /**
- * Match a LiteLLM model id against the catalog index. Tries, in order:
- * the raw id, the id after the first `/` route segment, after the last
- * `/`, then each of those with `:tag` and alias suffixes stripped.
+ * Catalog ids to try for a LiteLLM model id, in order: the raw id, the
+ * id after the first `/` route segment, after the last `/`, then each of
+ * those with `:tag` and alias suffixes stripped.
  */
-export function matchModelsDev(
-  index: Map<string, ModelsDevModel>,
-  id: string,
-): ModelsDevModel | undefined {
+function candidateIds(id: string): string[] {
   const lower = id.toLowerCase()
   const candidates: string[] = [lower]
   if (lower.includes('/')) {
@@ -146,9 +163,43 @@ export function matchModelsDev(
       candidates.push(current)
     }
   }
+  return [...new Set(candidates)]
+}
+
+/** The maker's entry a reseller's entry names as `canonical_model_id`. */
+function makerEntry(index: ModelsDevIndex, model: ModelsDevModel): ModelsDevModel | undefined {
+  const canonical = model.canonical_model_id?.toLowerCase()
+  const slash = canonical ? canonical.indexOf('/') : -1
+  if (!canonical || slash <= 0) return undefined
+  return index.providers.get(canonical.slice(0, slash))?.get(canonical.slice(slash + 1))
+}
+
+/**
+ * Match a LiteLLM model id against the catalog. First the entry of the
+ * provider that serves the model (`providers`: LiteLLM's
+ * `litellm_provider`, e.g. `zai`, when the catalog has that provider),
+ * then the best entry across providers, resolved to the maker's entry it
+ * names. Resellers list models under the gateway's own id shape
+ * (`zai/glm-5.4`), so a raw-id hit alone may be a reseller's entry with
+ * fewer modalities or other limits.
+ */
+export function matchModelsDev(
+  index: ModelsDevIndex,
+  id: string,
+  providers: ReadonlyArray<string | null | undefined> = [],
+): ModelsDevModel | undefined {
+  const candidates = candidateIds(id)
+  for (const provider of providers) {
+    const models = provider ? index.providers.get(provider.toLowerCase()) : undefined
+    if (!models) continue
+    for (const candidate of candidates) {
+      const hit = models.get(candidate)
+      if (hit) return hit
+    }
+  }
   for (const candidate of candidates) {
     const hit = index.get(candidate)
-    if (hit) return hit
+    if (hit) return makerEntry(index, hit) ?? hit
   }
   return undefined
 }
